@@ -1,0 +1,7 @@
+# Personal CD rips (large binaries + disc-specific metadata) -- never checked in
+*.bin
+*.cue
+*.toc
+
+__pycache__/
+*.pyc
