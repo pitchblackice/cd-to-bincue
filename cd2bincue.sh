@@ -2,6 +2,7 @@
 # Rip an audio CD to a BIN/CUE image that plays correctly in normal players.
 #
 # Usage:  ./cd2bincue.sh [basename]
+#         ./cd2bincue.sh --update-cd-text <name>.cue
 #   env:  DEV=/dev/cdrom   optical device
 #         SKIP_VERIFY=1    don't do the byte-order verification re-read
 #         NO_LOOKUP=1      don't query MusicBrainz when the disc has no CD-TEXT
@@ -18,11 +19,26 @@
 # fetch_cdtext.py looks it up on MusicBrainz (via cd-discid for the TOC-based
 # disc id -- `sudo apt install cd-discid`) and writes it into the .toc first,
 # in the same shape, so it flows through the same code path either way.
+#
+# --update-cd-text <name>.cue does NOT rip anything -- it returns immediately
+# after updating just that .cue in place. It looks up CD-TEXT on MusicBrainz,
+# identifying the disc from the cue's own TRACK/INDEX layout and its .bin's
+# size, with no drive access at all.
 set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+if [[ ${1:-} == --update-cd-text ]]; then
+    cue=${2:-}
+    if [[ -z $cue ]]; then
+        echo "usage: $0 --update-cd-text <name>.cue" >&2
+        exit 2
+    fi
+    exec python3 "$here/fetch_cdtext.py" --update-cd-text "$cue"
+fi
 
 DEV=${DEV:-/dev/cdrom}
 name=${1:-}
-here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 # 0. No basename given: do a quick TOC-only read (--fast-toc skips pregaps/
 #    index marks, so this is seconds not minutes) purely to learn the disc's

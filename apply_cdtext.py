@@ -79,6 +79,30 @@ def track_lines(track):
     return lines
 
 
+# Lines this module itself writes into a cue (disc- and track-level). Stripped before re-inserting
+# fresh ones so grafting is idempotent -- safe to re-run against a cue that already has CD-TEXT on it,
+# which fetch_cdtext.py's --update-cd-text needs since "update" implies overwriting a prior graft.
+CUE_META_RE = re.compile(r'^\s*(CATALOG\b|TITLE\s|PERFORMER\s|SONGWRITER\s|ISRC\s|'
+                          r'REM\s+(?:COMPOSER|ARRANGER|MESSAGE|DISC_ID|GENRE|UPC_EAN)\s)')
+
+
+def merge_cdtext_into_cue(cue_text, catalog, disc, tracks):
+    """Strip any previously-grafted CD-TEXT lines out of cue_text, then insert fresh ones from
+    catalog/disc/tracks. Returns the new cue text; does not touch disk."""
+    cue_lines = [line for line in cue_text.splitlines() if not CUE_META_RE.match(line)]
+
+    out = disc_lines(catalog, disc)
+    track_idx = 0
+    for line in cue_lines:
+        out.append(line)
+        if re.match(r"^\s*TRACK\s+\d+\s+AUDIO", line):
+            if track_idx < len(tracks):
+                out.extend(track_lines(tracks[track_idx]))
+            track_idx += 1
+
+    return "\n".join(out) + "\n"
+
+
 def main():
     if len(sys.argv) != 3:
         print("usage: apply_cdtext.py <name>.toc <name>.cue", file=sys.stderr)
@@ -94,19 +118,10 @@ def main():
         return 0
 
     with open(cue_path) as f:
-        cue_lines = f.read().splitlines()
-
-    out = disc_lines(catalog, disc)
-    track_idx = 0
-    for line in cue_lines:
-        out.append(line)
-        if re.match(r"^\s*TRACK\s+\d+\s+AUDIO", line):
-            if track_idx < len(tracks):
-                out.extend(track_lines(tracks[track_idx]))
-            track_idx += 1
+        cue_text = f.read()
 
     with open(cue_path, "w") as f:
-        f.write("\n".join(out) + "\n")
+        f.write(merge_cdtext_into_cue(cue_text, catalog, disc, tracks))
 
     have = [k for k in ("TITLE", "PERFORMER") if disc.get(k)]
     print(f">> wrote CD-TEXT to {cue_path}" + (f" ({', '.join(have)})" if have else ""))

@@ -6,6 +6,7 @@ doesn't carry any).
 
     ./cd2bincue.sh                    # auto-names from CD-TEXT / MusicBrainz
     ./cd2bincue.sh "Artist - Album"   # or name it yourself
+    ./cd2bincue.sh --update-cd-text "Artist - Album.cue"   # fetch/refresh CD-TEXT on an existing cue, no drive needed
 
 ## Requirements
 
@@ -129,6 +130,26 @@ Set `NO_LOOKUP=1` to skip the MusicBrainz step entirely (offline rips, or
 just don't want to phone home). Either way it's non-fatal: no `cd-discid`,
 no network, or no match all just leave the `.toc` without CD-TEXT and the
 rip proceeds.
+
+### Updating CD-TEXT on an existing rip
+
+    ./cd2bincue.sh --update-cd-text "Artist - Album.cue"
+
+For a `.cue` you already have (from this tool or otherwise) that has no
+CD-TEXT, or has stale CD-TEXT you want to refresh. This does **not** rip
+anything -- it updates only that `.cue` and returns. It never touches the
+drive: a single-`FILE` cue's own `TRACK`/`INDEX 01` positions plus its
+`.bin`'s size are exactly the per-track frame offsets `cd-discid` would
+otherwise read off the drive (each cue frame position plus the standard
+150-frame lead-in pregap), so the same MusicBrainz disc-id hash and lookup
+run against those instead. On a match, the fetched CD-TEXT is grafted
+straight into the `.cue` (via the same `merge_cdtext_into_cue` used by
+`apply_cdtext.py`), replacing rather than duplicating anything an earlier
+graft left there -- safe to re-run. No match, no `.bin` alongside the
+`.cue`, or a network failure all just leave the `.cue` unchanged.
+
+This mode ignores `DEV`/`NO_LOOKUP`/`SKIP_VERIFY` -- it neither touches the
+drive nor does any verification.
 
 With no basename given on the command line, `cd2bincue.sh` does a quick
 TOC-only read first (fast -- seconds, not minutes) purely to derive

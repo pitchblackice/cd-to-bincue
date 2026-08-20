@@ -20,18 +20,28 @@ that wants to name a file after the disc. --no-fetch skips the MusicBrainz
 lookup entirely, so --print-name only succeeds if the disc carries CD-TEXT
 itself.
 
+--update-cd-text <name>.cue looks up and grafts CD-TEXT onto an *existing*
+cue after the fact, with no drive and no .toc involved. A single-FILE cue's
+own TRACK/INDEX 01 layout plus its .bin's size is exactly the information
+cd-discid would otherwise read off the drive, so that's used to compute the
+same MusicBrainz disc id and the result is grafted straight into the .cue
+(idempotent -- re-running it replaces rather than duplicates a prior graft).
+
 Usage: fetch_cdtext.py [--print-name] [--no-fetch] <name>.toc <device>
+       fetch_cdtext.py --update-cd-text <name>.cue
 """
 import argparse
 import base64
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
 import urllib.error
 import urllib.request
 
+from apply_cdtext import merge_cdtext_into_cue
 from toctext import escape_for_toc, parse_disc_text
 
 MB_API = "https://musicbrainz.org/ws/2/discid/{}?fmt=json&inc=recordings+artist-credits+labels"
@@ -55,6 +65,52 @@ def read_offsets(device):
     offsets = nums[1:1 + last]
     leadout = nums[1 + last]
     return last, offsets, leadout
+
+
+FRAMES_PER_SECOND = 75
+LEAD_IN_FRAMES = 150  # standard 2-second pregap before track 1 index 01 -- not stored in the .bin payload
+SECTOR_BYTES = 2352
+
+
+def frames_from_cue_timestamp(ts):
+    mm, ss, ff = (int(x) for x in ts.split(":"))
+    return (mm * 60 + ss) * FRAMES_PER_SECOND + ff
+
+
+def read_offsets_from_cue(cue_path):
+    """Derive MusicBrainz disc offsets from a cue's own TRACK/INDEX 01 layout and its .bin's size, in
+    place of cd-discid reading them off the drive. A cue's INDEX 01 timestamps are frame positions
+    within the .bin, which starts right where the disc's standard lead-in pregap ends -- so disc-frame
+    offset = cue frame + LEAD_IN_FRAMES, same convention cd-discid's own numbers use.
+
+    Returns (last_track, offsets, leadout, bin_path). Raises ValueError/OSError on anything that keeps
+    this from being computed (not a single-FILE cue, missing INDEX 01, missing .bin).
+    """
+    with open(cue_path) as f:
+        cue_text = f.read()
+
+    file_matches = re.findall(r'^\s*FILE\s+"([^"]+)"\s+BINARY\s*$', cue_text, re.M)
+    if len(file_matches) != 1:
+        raise ValueError(f"expected exactly one FILE ... BINARY line in {cue_path}, found {len(file_matches)}")
+    bin_path = os.path.join(os.path.dirname(cue_path), file_matches[0])
+
+    track_starts = [m.start() for m in re.finditer(r"^\s*TRACK\s+\d+\s+AUDIO\s*$", cue_text, re.M)]
+    if not track_starts:
+        raise ValueError(f"no TRACK ... AUDIO entries found in {cue_path}")
+    track_starts.append(len(cue_text))
+
+    offsets = []
+    for i in range(len(track_starts) - 1):
+        seg = cue_text[track_starts[i]:track_starts[i + 1]]
+        idx01 = re.search(r"^\s*INDEX\s+01\s+(\d+:\d+:\d+)", seg, re.M)
+        if not idx01:
+            raise ValueError(f"a TRACK in {cue_path} has no INDEX 01")
+        offsets.append(frames_from_cue_timestamp(idx01.group(1)) + LEAD_IN_FRAMES)
+
+    total_frames = os.path.getsize(bin_path) // SECTOR_BYTES
+    leadout = total_frames + LEAD_IN_FRAMES
+
+    return len(offsets), offsets, leadout, bin_path
 
 
 def artist_name(credit):
@@ -196,15 +252,80 @@ def ensure_cdtext(toc_path, toc_text, device, no_fetch):
     return toc_text
 
 
+def update_cue_cd_text(cue_path):
+    """Look up CD-TEXT on MusicBrainz using cue_path's own track layout to identify the disc, and graft
+    it into cue_path in place -- no drive, no .toc. Never raises: any failure just leaves the cue
+    untouched and this returns a non-zero status for the caller to notice.
+    """
+    try:
+        last, offsets, leadout, bin_path = read_offsets_from_cue(cue_path)
+    except (ValueError, OSError) as e:
+        print(f">> could not derive disc offsets from {cue_path} ({e})", file=sys.stderr)
+        return 1
+
+    discid = mb_disc_id(last, offsets, leadout)
+    print(f">> looking up disc id {discid} on MusicBrainz (from {os.path.basename(bin_path)}'s layout)",
+          file=sys.stderr)
+
+    try:
+        release, alternatives = fetch_release(discid)
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as e:
+        print(f">> MusicBrainz lookup failed ({e}); cue left unchanged", file=sys.stderr)
+        return 1
+
+    if not release:
+        print(">> no MusicBrainz match for this disc; cue left unchanged", file=sys.stderr)
+        return 1
+
+    if len(alternatives) > 1:
+        print(f">> {len(alternatives)} releases share this disc id, using the first:", file=sys.stderr)
+        for r in alternatives:
+            print(f"   - {r.get('id')}: {r.get('title')}", file=sys.stderr)
+
+    medium = matching_medium(release, discid)
+    performer = artist_name(release.get("artist-credit"))
+    disc = {
+        "TITLE": release.get("title"),
+        "PERFORMER": performer,
+        "DISC_ID": discid,
+        "UPC_EAN": release.get("barcode") or None,
+    }
+    tracks = [
+        {"TITLE": t.get("title"), "PERFORMER": artist_name(t.get("artist-credit")) or performer}
+        for t in medium.get("tracks", [])
+    ]
+
+    with open(cue_path) as f:
+        cue_text = f.read()
+
+    # catalog=None: MusicBrainz's barcode is the UPC/EAN CD-TEXT field, not a disc CATALOG number --
+    # same split fetch_cdtext.py's toc-based path makes (that one goes through cdtext_block/inject
+    # instead, but the distinction is identical).
+    with open(cue_path, "w") as f:
+        f.write(merge_cdtext_into_cue(cue_text, None, disc, tracks))
+
+    print(f">> wrote CD-TEXT for \"{release.get('title')}\" -- {performer} into {cue_path}", file=sys.stderr)
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("toc_path", metavar="<name>.toc")
-    ap.add_argument("device")
+    ap.add_argument("toc_path", metavar="<name>.toc", nargs="?")
+    ap.add_argument("device", nargs="?")
     ap.add_argument("--print-name", action="store_true",
                      help='print "<Performer> - <Title>" from the disc CD-TEXT to stdout')
     ap.add_argument("--no-fetch", action="store_true",
                      help="don't query MusicBrainz; only use CD-TEXT already on the disc")
+    ap.add_argument("--update-cd-text", metavar="<name>.cue",
+                     help="graft MusicBrainz CD-TEXT onto an existing cue, identified from the cue's own "
+                          "track layout -- no drive or .toc needed. Mutually exclusive with the other args.")
     args = ap.parse_args()
+
+    if args.update_cd_text:
+        return update_cue_cd_text(args.update_cd_text)
+
+    if not args.toc_path or not args.device:
+        ap.error("<name>.toc and <device> are required unless --update-cd-text is given")
 
     with open(args.toc_path) as f:
         toc_text = f.read()
