@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Rip an audio CD to a BIN/CUE image that plays correctly in normal players.
 #
-# Usage:  ./cd2bincue.sh [basename]
-#         ./cd2bincue.sh --update-cd-text <name>.cue
+# Usage:  ./cd2bincue.sh [--artist NAME] [--album NAME] [--discid ID] [basename]
+#         ./cd2bincue.sh --update-cd-text <name>.cue [--artist NAME] [--album NAME] [--discid ID]
 #   env:  DEV=/dev/cdrom   optical device
 #         SKIP_VERIFY=1    don't do the byte-order verification re-read
 #         NO_LOOKUP=1      don't query MusicBrainz when the disc has no CD-TEXT
@@ -10,8 +10,20 @@
 # With no basename, one is derived from the disc's own CD-TEXT (or, failing
 # that, a MusicBrainz lookup) as "<Artist> - <Album>".
 #
-# Produces <basename>.bin (little-endian raw 2352-byte sectors) and
-# <basename>.cue.  Keeps <basename>.toc as the lossless record of the TOC.
+# --artist/--album give MusicBrainz a hint to search on when the disc's exact
+# id has no match there (common for discs MusicBrainz doesn't have this
+# pressing's TOC for). They only kick in as a fallback after the disc-id
+# lookup itself comes up empty.
+#
+# --discid ID skips computing the MusicBrainz disc id from the drive/cue and
+# looks that id up directly -- for when you've already found the right disc
+# (or the right alternate pressing) on musicbrainz.org by hand.
+#
+# Produces ./<basename>/<basename>.bin (little-endian raw 2352-byte sectors),
+# ./<basename>/<basename>.cue, and (when a MusicBrainz release is identified
+# and the Cover Art Archive has one) ./<basename>/cover.<ext>.  <basename>.toc
+# is used along the way but deleted once the cue is built, since the cue is
+# the lossless-enough record from that point on.
 #
 # CD-TEXT: cdrdao read-cd already pulls any CD-TEXT the disc itself carries
 # into the .toc, but toc2cue drops CATALOG/ISRC/CD-TEXT entirely when
@@ -28,17 +40,58 @@ set -euo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
-if [[ ${1:-} == --update-cd-text ]]; then
-    cue=${2:-}
-    if [[ -z $cue ]]; then
-        echo "usage: $0 --update-cd-text <name>.cue" >&2
-        exit 2
-    fi
-    exec python3 "$here/fetch_cdtext.py" --update-cd-text "$cue"
+name=""
+update_cue=""
+artist=""
+album=""
+discid=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --update-cd-text)
+            [[ $# -ge 2 ]] || { echo "usage: $0 --update-cd-text <name>.cue" >&2; exit 2; }
+            update_cue=$2
+            shift 2
+            ;;
+        --artist)
+            [[ $# -ge 2 ]] || { echo "usage: $0 --artist <name> ..." >&2; exit 2; }
+            artist=$2
+            shift 2
+            ;;
+        --album)
+            [[ $# -ge 2 ]] || { echo "usage: $0 --album <name> ..." >&2; exit 2; }
+            album=$2
+            shift 2
+            ;;
+        --discid)
+            [[ $# -ge 2 ]] || { echo "usage: $0 --discid <id> ..." >&2; exit 2; }
+            discid=$2
+            shift 2
+            ;;
+        -*)
+            echo "unknown option: $1" >&2
+            exit 2
+            ;;
+        *)
+            if [[ -n $name ]]; then
+                echo "unexpected extra argument: $1" >&2
+                exit 2
+            fi
+            name=$1
+            shift
+            ;;
+    esac
+done
+
+if [[ -n $update_cue ]]; then
+    lookup_args=(--update-cd-text "$update_cue" --cover-art "$(dirname -- "$update_cue")/cover")
+    [[ -n $artist ]] && lookup_args+=(--artist "$artist")
+    [[ -n $album ]] && lookup_args+=(--album "$album")
+    [[ -n $discid ]] && lookup_args+=(--discid "$discid")
+    exec python3 "$here/fetch_cdtext.py" "${lookup_args[@]}"
 fi
 
 DEV=${DEV:-/dev/cdrom}
-name=${1:-}
 
 # 0. No basename given: do a quick TOC-only read (--fast-toc skips pregaps/
 #    index marks, so this is seconds not minutes) purely to learn the disc's
@@ -58,6 +111,9 @@ if [[ -z $name ]]; then
     fi
     lookup_args=(--print-name)
     [[ ${NO_LOOKUP:-0} == 1 ]] && lookup_args+=(--no-fetch)
+    [[ -n $artist ]] && lookup_args+=(--artist "$artist")
+    [[ -n $album ]] && lookup_args+=(--album "$album")
+    [[ -n $discid ]] && lookup_args+=(--discid "$discid")
     name=$(python3 "$here/fetch_cdtext.py" "${lookup_args[@]}" "$name_toc" "$DEV") || name=""
     rm -rf "$name_tmpdir"
     trap - EXIT
@@ -69,13 +125,17 @@ if [[ -z $name ]]; then
     echo ">> using \"$name\" from CD-TEXT"
 fi
 
-for f in "$name.bin" "$name.cue" "$name.toc" "$name.msb.bin"; do
+shopt -s nullglob
+existing=("$name.bin" "$name.cue" "$name.toc" "$name.msb.bin" "$name.cover".* \
+          "$name/$name.bin" "$name/$name.cue" "$name/cover".*)
+shopt -u nullglob
+for f in "${existing[@]}"; do
     if [[ -e $f ]]; then
         if [[ $auto_named == 1 ]]; then
             reply=""
             read -r -p "\"$f\" already exists -- overwrite the \"$name\" rip? [y/N] " reply || reply=""
             case "$reply" in
-                [yY]|[yY][eE][sS]) rm -f "$name.bin" "$name.cue" "$name.toc" "$name.msb.bin"; break ;;
+                [yY]|[yY][eE][sS]) rm -f "${existing[@]}"; break ;;
                 *) echo "aborting" >&2; exit 1 ;;
             esac
         else
@@ -104,8 +164,12 @@ cdrdao read-cd \
 # 1b. No CD-TEXT on the disc itself?  Try to identify it via MusicBrainz and
 #     write the same CD_TEXT blocks cdrdao would have, straight into the toc.
 if [[ ${NO_LOOKUP:-0} != 1 ]]; then
-    echo ">> checking for CD-TEXT"
-    python3 "$here/fetch_cdtext.py" "$name.toc" "$DEV" || true
+    echo ">> checking for CD-TEXT and cover art"
+    lookup_args=(--cover-art "$name.cover")
+    [[ -n $artist ]] && lookup_args+=(--artist "$artist")
+    [[ -n $album ]] && lookup_args+=(--album "$album")
+    [[ -n $discid ]] && lookup_args+=(--discid "$discid")
+    python3 "$here/fetch_cdtext.py" "${lookup_args[@]}" "$name.toc" "$DEV" || true
 fi
 
 # 2. TOC -> cue.
@@ -140,6 +204,24 @@ if [[ ${SKIP_VERIFY:-0} != 1 ]]; then
     fi
 fi
 
+
+# 6. Give this rip its own folder -- move the bin/cue in (they reference each
+#    other by basename only, so a shared move keeps the cue working), rename
+#    any fetched cover art to plain "cover.<ext>" (nothing else needs it to
+#    match the basename), and drop the toc once it's no longer needed.
+echo ">> moving output into ./$name/"
+mkdir -p "$name"
+mv -- "$name.bin" "$name.cue" "$name/"
+shopt -s nullglob
+cover_files=("$name.cover".*)
+shopt -u nullglob
+if [[ ${#cover_files[@]} -gt 0 ]]; then
+    mv -- "${cover_files[0]}" "$name/cover.${cover_files[0]##*.}"
+fi
+rm -f "$name.toc"
+
 echo
 echo "done:"
-ls -lh "$name.bin" "$name.cue" "$name.toc"
+shopt -s nullglob
+ls -lh "$name/$name.bin" "$name/$name.cue" "$name"/cover.*
+shopt -u nullglob

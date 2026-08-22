@@ -20,6 +20,27 @@ that wants to name a file after the disc. --no-fetch skips the MusicBrainz
 lookup entirely, so --print-name only succeeds if the disc carries CD-TEXT
 itself.
 
+--artist/--album give MusicBrainz a hint when the exact disc id has no match
+(a common case for discs MusicBrainz doesn't have this exact pressing's TOC
+for). If the disc-id lookup comes up empty and either is given, a free-text
+MusicBrainz search for that artist/album is tried as a fallback, and its top
+hit is used instead.
+
+--discid <id> skips computing the disc id from the drive/cue entirely and
+looks that id up on MusicBrainz directly -- for when you've already found
+the right disc (or the right alternate pressing) on musicbrainz.org and want
+its CD-TEXT without relying on this disc's own offsets matching it.
+
+--cover-art <path-without-extension> downloads the release's front cover
+from the Cover Art Archive (https://coverartarchive.org) once a MusicBrainz
+release has been identified -- via disc id, the --artist/--album fallback
+search, or --discid -- and saves it to <path-without-extension>.<ext>, ext
+taken from the response's Content-Type (usually .jpg). This runs even when
+the disc already carries its own CD-TEXT (which otherwise short-circuits the
+MusicBrainz lookup entirely), since cover art still needs a release id.
+Never fatal: no release match, no art on the archive, or a network failure
+all just skip it.
+
 --update-cd-text <name>.cue looks up and grafts CD-TEXT onto an *existing*
 cue after the fact, with no drive and no .toc involved. A single-FILE cue's
 own TRACK/INDEX 01 layout plus its .bin's size is exactly the information
@@ -27,8 +48,10 @@ cd-discid would otherwise read off the drive, so that's used to compute the
 same MusicBrainz disc id and the result is grafted straight into the .cue
 (idempotent -- re-running it replaces rather than duplicates a prior graft).
 
-Usage: fetch_cdtext.py [--print-name] [--no-fetch] <name>.toc <device>
-       fetch_cdtext.py --update-cd-text <name>.cue
+Usage: fetch_cdtext.py [--print-name] [--no-fetch] [--artist NAME] [--album NAME] [--discid ID]
+                       [--cover-art PATH] <name>.toc <device>
+       fetch_cdtext.py --update-cd-text <name>.cue [--artist NAME] [--album NAME] [--discid ID]
+                       [--cover-art PATH]
 """
 import argparse
 import base64
@@ -39,12 +62,22 @@ import re
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from apply_cdtext import merge_cdtext_into_cue
 from toctext import escape_for_toc, parse_disc_text
 
 MB_API = "https://musicbrainz.org/ws/2/discid/{}?fmt=json&inc=recordings+artist-credits+labels"
+MB_RELEASE_API = "https://musicbrainz.org/ws/2/release/{}?fmt=json&inc=recordings+artist-credits+labels"
+MB_SEARCH_API = "https://musicbrainz.org/ws/2/release/?query={}&fmt=json&limit=5"
+COVER_ART_API = "https://coverartarchive.org/release/{}/front"
+COVER_ART_EXT_BY_CONTENT_TYPE = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
 USER_AGENT = "cd2bincue/1.0 ( personal CD-ripping script, no public tracker )"
 
 
@@ -139,6 +172,62 @@ def fetch_release(discid):
     return (releases[0] if releases else None), releases
 
 
+def fetch_release_by_id(release_id):
+    req = urllib.request.Request(MB_RELEASE_API.format(release_id), headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.load(resp)
+
+
+def search_release(artist, album):
+    """Fall back to a free-text MusicBrainz search using an artist/album hint, for when the exact
+    disc id has no match (e.g. MusicBrainz doesn't know this particular pressing's TOC). Returns
+    (release, alternatives) shaped like fetch_release's, or (None, []) if nothing came back or
+    neither hint was given. Raises the same network/parse errors fetch_release does.
+    """
+    if not (artist or album):
+        return None, []
+    parts = []
+    if artist:
+        parts.append(f'artist:"{artist}"')
+    if album:
+        parts.append(f'release:"{album}"')
+    query = urllib.parse.quote(" AND ".join(parts))
+    req = urllib.request.Request(MB_SEARCH_API.format(query), headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.load(resp)
+    hits = data.get("releases") or []
+    if not hits:
+        return None, []
+    return fetch_release_by_id(hits[0]["id"]), hits
+
+
+def fetch_cover_art(release_id, dest_base):
+    """Download the release's front cover from the Cover Art Archive to dest_base + an extension
+    taken from the response's Content-Type. Returns the path written, or None if the release has
+    no front cover there or the fetch fails. Never raises.
+    """
+    req = urllib.request.Request(COVER_ART_API.format(release_id), headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = resp.read()
+            content_type = resp.headers.get("Content-Type", "").split(";")[0].strip()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            print(">> no cover art on the Cover Art Archive for this release", file=sys.stderr)
+        else:
+            print(f">> cover art fetch failed ({e})", file=sys.stderr)
+        return None
+    except (urllib.error.URLError, OSError) as e:
+        print(f">> cover art fetch failed ({e})", file=sys.stderr)
+        return None
+
+    dest_path = dest_base + COVER_ART_EXT_BY_CONTENT_TYPE.get(content_type, ".jpg")
+    with open(dest_path, "wb") as f:
+        f.write(data)
+    print(f">> saved cover art to {dest_path}", file=sys.stderr)
+    return dest_path
+
+
 def matching_medium(release, discid):
     media = release.get("media", [])
     for m in media:
@@ -199,13 +288,20 @@ def inject(toc_text, release, discid, tracks):
     return "\n".join(out) + "\n"
 
 
-def ensure_cdtext(toc_path, toc_text, device, no_fetch):
+def ensure_cdtext(toc_path, toc_text, device, no_fetch, artist=None, album=None, discid=None, cover_art=None):
     """Make sure toc_text has disc-level CD-TEXT, fetching it from MusicBrainz if needed.
+
+    artist/album, if given, are tried as a free-text search fallback when the exact disc id has
+    no match. discid, if given, is used as-is instead of being computed from the drive's TOC.
+    cover_art, if given, is a path (no extension) to save the release's front cover to -- this
+    still runs even when the disc already has its own CD-TEXT, since that alone doesn't need a
+    MusicBrainz lookup but cover art does.
 
     Returns the (possibly updated) toc_text, and writes it back to toc_path if it changed.
     Never raises: any failure just leaves toc_text as it was.
     """
-    if re.search(r"^\s*CD_TEXT\s*\{", toc_text, re.M):
+    has_cdtext = bool(re.search(r"^\s*CD_TEXT\s*\{", toc_text, re.M))
+    if has_cdtext and not cover_art:
         print(">> disc already has CD-TEXT, skipping MusicBrainz lookup", file=sys.stderr)
         return toc_text
 
@@ -213,23 +309,36 @@ def ensure_cdtext(toc_path, toc_text, device, no_fetch):
         print(">> --no-fetch set, skipping MusicBrainz lookup", file=sys.stderr)
         return toc_text
 
-    try:
-        last, offsets, leadout = read_offsets(device)
-    except FileNotFoundError:
-        print(">> cd-discid not installed (sudo apt install cd-discid); skipping CD-TEXT lookup", file=sys.stderr)
-        return toc_text
-    except (RuntimeError, subprocess.TimeoutExpired, ValueError, IndexError) as e:
-        print(f">> could not read TOC offsets for disc lookup ({e}); skipping", file=sys.stderr)
-        return toc_text
+    if discid:
+        print(f">> using given disc id {discid} on MusicBrainz", file=sys.stderr)
+    else:
+        try:
+            last, offsets, leadout = read_offsets(device)
+        except FileNotFoundError:
+            print(">> cd-discid not installed (sudo apt install cd-discid); skipping CD-TEXT lookup",
+                  file=sys.stderr)
+            return toc_text
+        except (RuntimeError, subprocess.TimeoutExpired, ValueError, IndexError) as e:
+            print(f">> could not read TOC offsets for disc lookup ({e}); skipping", file=sys.stderr)
+            return toc_text
 
-    discid = mb_disc_id(last, offsets, leadout)
-    print(f">> looking up disc id {discid} on MusicBrainz", file=sys.stderr)
+        discid = mb_disc_id(last, offsets, leadout)
+        print(f">> looking up disc id {discid} on MusicBrainz", file=sys.stderr)
 
     try:
         release, alternatives = fetch_release(discid)
     except (urllib.error.URLError, OSError, json.JSONDecodeError) as e:
         print(f">> MusicBrainz lookup failed ({e}); continuing without CD-TEXT", file=sys.stderr)
         return toc_text
+
+    if not release and (artist or album):
+        print(f">> disc id {discid} had no MusicBrainz match; trying artist/album search "
+              f"({artist or '?'} / {album or '?'})", file=sys.stderr)
+        try:
+            release, alternatives = search_release(artist, album)
+        except (urllib.error.URLError, OSError, json.JSONDecodeError) as e:
+            print(f">> MusicBrainz search failed ({e}); continuing without CD-TEXT", file=sys.stderr)
+            return toc_text
 
     if not release:
         print(">> no MusicBrainz match for this disc; continuing without CD-TEXT", file=sys.stderr)
@@ -239,6 +348,12 @@ def ensure_cdtext(toc_path, toc_text, device, no_fetch):
         print(f">> {len(alternatives)} releases share this disc id, using the first:", file=sys.stderr)
         for r in alternatives:
             print(f"   - {r.get('id')}: {r.get('title')}", file=sys.stderr)
+
+    if cover_art:
+        fetch_cover_art(release.get("id"), cover_art)
+
+    if has_cdtext:
+        return toc_text
 
     medium = matching_medium(release, discid)
     tracks = medium.get("tracks", [])
@@ -252,26 +367,41 @@ def ensure_cdtext(toc_path, toc_text, device, no_fetch):
     return toc_text
 
 
-def update_cue_cd_text(cue_path):
+def update_cue_cd_text(cue_path, artist=None, album=None, discid=None, cover_art=None):
     """Look up CD-TEXT on MusicBrainz using cue_path's own track layout to identify the disc, and graft
-    it into cue_path in place -- no drive, no .toc. Never raises: any failure just leaves the cue
-    untouched and this returns a non-zero status for the caller to notice.
+    it into cue_path in place -- no drive, no .toc. artist/album, if given, are tried as a free-text
+    search fallback when the exact disc id has no match. discid, if given, is used as-is instead of
+    being derived from the cue's own layout. cover_art, if given, is a path (no extension) to save the
+    release's front cover to. Never raises: any failure just leaves the cue untouched and this returns
+    a non-zero status for the caller to notice.
     """
-    try:
-        last, offsets, leadout, bin_path = read_offsets_from_cue(cue_path)
-    except (ValueError, OSError) as e:
-        print(f">> could not derive disc offsets from {cue_path} ({e})", file=sys.stderr)
-        return 1
+    if discid:
+        print(f">> using given disc id {discid} on MusicBrainz", file=sys.stderr)
+    else:
+        try:
+            last, offsets, leadout, bin_path = read_offsets_from_cue(cue_path)
+        except (ValueError, OSError) as e:
+            print(f">> could not derive disc offsets from {cue_path} ({e})", file=sys.stderr)
+            return 1
 
-    discid = mb_disc_id(last, offsets, leadout)
-    print(f">> looking up disc id {discid} on MusicBrainz (from {os.path.basename(bin_path)}'s layout)",
-          file=sys.stderr)
+        discid = mb_disc_id(last, offsets, leadout)
+        print(f">> looking up disc id {discid} on MusicBrainz (from {os.path.basename(bin_path)}'s layout)",
+              file=sys.stderr)
 
     try:
         release, alternatives = fetch_release(discid)
     except (urllib.error.URLError, OSError, json.JSONDecodeError) as e:
         print(f">> MusicBrainz lookup failed ({e}); cue left unchanged", file=sys.stderr)
         return 1
+
+    if not release and (artist or album):
+        print(f">> disc id {discid} had no MusicBrainz match; trying artist/album search "
+              f"({artist or '?'} / {album or '?'})", file=sys.stderr)
+        try:
+            release, alternatives = search_release(artist, album)
+        except (urllib.error.URLError, OSError, json.JSONDecodeError) as e:
+            print(f">> MusicBrainz search failed ({e}); cue left unchanged", file=sys.stderr)
+            return 1
 
     if not release:
         print(">> no MusicBrainz match for this disc; cue left unchanged", file=sys.stderr)
@@ -281,6 +411,9 @@ def update_cue_cd_text(cue_path):
         print(f">> {len(alternatives)} releases share this disc id, using the first:", file=sys.stderr)
         for r in alternatives:
             print(f"   - {r.get('id')}: {r.get('title')}", file=sys.stderr)
+
+    if cover_art:
+        fetch_cover_art(release.get("id"), cover_art)
 
     medium = matching_medium(release, discid)
     performer = artist_name(release.get("artist-credit"))
@@ -316,13 +449,23 @@ def main():
                      help='print "<Performer> - <Title>" from the disc CD-TEXT to stdout')
     ap.add_argument("--no-fetch", action="store_true",
                      help="don't query MusicBrainz; only use CD-TEXT already on the disc")
+    ap.add_argument("--artist", help="artist name hint, used as a MusicBrainz search fallback if the "
+                                      "disc id itself has no match")
+    ap.add_argument("--album", help="album/release title hint, used as a MusicBrainz search fallback "
+                                     "if the disc id itself has no match")
+    ap.add_argument("--discid", help="use this MusicBrainz disc id directly instead of computing one "
+                                      "from the drive/cue -- for a disc id found by hand on musicbrainz.org")
+    ap.add_argument("--cover-art", metavar="PATH",
+                     help="download the release's front cover from the Cover Art Archive to "
+                          "PATH.<ext> (ext from the response's Content-Type) once a release is identified")
     ap.add_argument("--update-cd-text", metavar="<name>.cue",
                      help="graft MusicBrainz CD-TEXT onto an existing cue, identified from the cue's own "
                           "track layout -- no drive or .toc needed. Mutually exclusive with the other args.")
     args = ap.parse_args()
 
     if args.update_cd_text:
-        return update_cue_cd_text(args.update_cd_text)
+        return update_cue_cd_text(args.update_cd_text, artist=args.artist, album=args.album,
+                                   discid=args.discid, cover_art=args.cover_art)
 
     if not args.toc_path or not args.device:
         ap.error("<name>.toc and <device> are required unless --update-cd-text is given")
@@ -330,7 +473,9 @@ def main():
     with open(args.toc_path) as f:
         toc_text = f.read()
 
-    toc_text = ensure_cdtext(args.toc_path, toc_text, args.device, args.no_fetch)
+    toc_text = ensure_cdtext(args.toc_path, toc_text, args.device, args.no_fetch,
+                              artist=args.artist, album=args.album, discid=args.discid,
+                              cover_art=args.cover_art)
 
     if not args.print_name:
         return 0

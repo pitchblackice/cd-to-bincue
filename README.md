@@ -6,7 +6,8 @@ doesn't carry any).
 
     ./cd2bincue.sh                    # auto-names from CD-TEXT / MusicBrainz
     ./cd2bincue.sh "Artist - Album"   # or name it yourself
-    ./cd2bincue.sh --update-cd-text "Artist - Album.cue"   # fetch/refresh CD-TEXT on an existing cue, no drive needed
+    ./cd2bincue.sh --artist Metallica --album "Master of Puppets"   # hint MusicBrainz when the disc id alone has no match
+    ./cd2bincue.sh --update-cd-text "Artist - Album.cue"   # fetch/refresh CD-TEXT (and cover art) on an existing cue, no drive needed
 
 ## Requirements
 
@@ -28,8 +29,12 @@ doesn't carry any).
 | `toctext.py` | Shared CD-TEXT parsing helpers for the two scripts above |
 | `verify_byteorder.py` | Confirms the final image is little-endian by searching for bytes from an independent `cdparanoia` read |
 
-Output per rip: `<basename>.bin`, `<basename>.cue`, and `<basename>.toc`
-(kept as the lossless record of the TOC). These are rip-specific and are
+Output per rip lands in `./<basename>/`: `<basename>.bin`, `<basename>.cue`,
+and, when a MusicBrainz release is identified and the [Cover Art
+Archive](https://coverartarchive.org) has a front cover for it, `cover.jpg`
+(or whatever extension the archive serves it as). A `<basename>.toc` is
+used along the way but deleted once the cue is built, since the cue is the
+lossless-enough record from that point on. These are rip-specific and are
 gitignored -- see below.
 
 ## Why not just cdrdao + toc2cue
@@ -131,6 +136,35 @@ just don't want to phone home). Either way it's non-fatal: no `cd-discid`,
 no network, or no match all just leave the `.toc` without CD-TEXT and the
 rip proceeds.
 
+### When the disc id alone doesn't find a match
+
+The exact disc-id lookup only matches a release if MusicBrainz has an entry
+for *this pressing's* TOC specifically -- common gaps even for well-known
+albums. Two flags help:
+
+- `--artist NAME` / `--album NAME` -- hints tried as a free-text MusicBrainz
+  search (`GET /ws/2/release?query=...`) whenever the disc-id lookup comes up
+  empty. Its top hit is used in place of the missing disc-id match, for
+  CD-TEXT and cover art alike.
+- `--discid ID` -- skips computing the disc id altogether and looks that id
+  up directly, for when you've already found the right disc (or the right
+  alternate pressing) on musicbrainz.org by hand.
+
+Both work in every mode -- the normal rip, `--update-cd-text`, and the
+CD-TEXT-only quick-read used to auto-name a rip.
+
+## Cover art
+
+Once a MusicBrainz release is identified -- whether from the disc id, the
+`--artist`/`--album` search fallback, or `--discid` -- its front cover is
+fetched from the [Cover Art Archive](https://coverartarchive.org) and saved
+as `cover.<ext>` (`.jpg`, `.png`, etc., taken from what the archive actually
+serves) inside the rip's output folder. This runs even when the disc already
+carries its own CD-TEXT, since text alone doesn't need a MusicBrainz lookup
+but cover art does. `NO_LOOKUP=1` also skips this, and it's otherwise
+non-fatal the same way CD-TEXT is: no match or no art there just means no
+`cover.<ext>`.
+
 ### Updating CD-TEXT on an existing rip
 
     ./cd2bincue.sh --update-cd-text "Artist - Album.cue"
@@ -145,8 +179,10 @@ otherwise read off the drive (each cue frame position plus the standard
 run against those instead. On a match, the fetched CD-TEXT is grafted
 straight into the `.cue` (via the same `merge_cdtext_into_cue` used by
 `apply_cdtext.py`), replacing rather than duplicating anything an earlier
-graft left there -- safe to re-run. No match, no `.bin` alongside the
-`.cue`, or a network failure all just leave the `.cue` unchanged.
+graft left there -- safe to re-run. The same match is also used to fetch
+cover art (see above) into `cover.<ext>` alongside the `.cue`. No match, no
+`.bin` alongside the `.cue`, or a network failure all just leave the `.cue`
+(and any existing cover art) unchanged.
 
 This mode ignores `DEV`/`NO_LOOKUP`/`SKIP_VERIFY` -- it neither touches the
 drive nor does any verification.
